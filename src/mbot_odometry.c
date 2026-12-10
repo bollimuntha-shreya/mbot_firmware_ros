@@ -5,6 +5,8 @@
 #define PI 3.14159265358979323846f
 #endif
 
+#define GYRODOM_THRESHOLD 0.125f
+
 void mbot_calculate_odometry(float vx, float vy, float wz, float dt, float* x, float* y, float* theta) {
     // Update pose
     *x += vx * dt * cos(*theta) - vy * dt * sin(*theta);
@@ -17,5 +19,16 @@ void mbot_calculate_odometry(float vx, float vy, float wz, float dt, float* x, f
 }
 
 void mbot_calculate_gyrodometry(float vx, float vy, float wz, float dt, float gyro_z, float* x, float* y, float* theta) {
+    float delta = gyro_z - wz;
+    float w_used = (fabsf(delta) > GYRODOM_THRESHOLD) ? gyro_z : wz;
+
+    *x += vx * dt * cosf(*theta) - vy * dt * sinf(*theta);
+    *y += vx * dt * sinf(*theta) + vy * dt * cosf(*theta);
+
+    *theta += w_used * dt;
+
+    while (*theta > PI) *theta -= 2.0f * PI;
+    while (*theta <= -PI) *theta += 2.0f * PI;
+
     return;
 }

@@ -197,6 +197,7 @@ double rc_filter_march(rc_filter_t* f, double new_input)
 	double tmp1 = 0.0;
 	double tmp2 = 0.0;
 	double new_out;
+	double raw_out;
 	// sanity checks
 	if(unlikely(!f->initialized)){
 		printf("ERROR in rc_filter_march, filter uninitialized\n");
@@ -219,6 +220,7 @@ double rc_filter_march(rc_filter_t* f, double new_input)
 	new_out=tmp2+tmp1;
 	// scale in case denominator doesn't have a leading 1
 	if(fabs(f->den.d[0] - 1.0) > zero_tolerance) new_out /= f->den.d[0];
+	raw_out = new_out;
 	// soft start limits
 	if(f->ss_en && f->step<f->ss_steps){
 		double a=f->sat_max*(f->step/f->ss_steps);
@@ -240,7 +242,7 @@ double rc_filter_march(rc_filter_t* f, double new_input)
 	}
 	// record the output to filter struct and ring buffer
 	f->newest_output = new_out;
-	rc_ringbuf_insert(&f->out_buf, new_out);
+	rc_ringbuf_insert(&f->out_buf, raw_out);//new_out);
 	// increment steps
 	f->step++;
 	return new_out;

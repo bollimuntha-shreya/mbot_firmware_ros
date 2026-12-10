@@ -52,6 +52,10 @@ typedef struct {
     // Encoder data
     int64_t last_encoder_time;
     int64_t encoder_delta_t;
+
+    float gyrodom_x;
+    float gyrodom_y;
+    float gyrodom_theta;
 } mbot_state_t;
 
 // Command structure
@@ -68,6 +72,7 @@ typedef struct {
 // Extern declarations for global state variables defined in mbot_classic_ros.c
 extern mbot_state_t mbot_state;
 extern mbot_cmd_t mbot_cmd;
+extern rcl_publisher_t gyrodom_publisher;
 
 /**
  * @brief Initialize microROS communication

@@ -203,6 +203,7 @@ static void mbot_publish_state(void) {
     // Encoders & Odometry & TF - every 4th tick (25 Hz at 100 Hz timer)
     if (tick % 4 == 0) {
         ret = rcl_publish(&odom_publisher, &odom_msg, NULL);
+        ret = rcl_publish(&gyrodom_publisher, &gyrodom_msg, NULL);
     }
 
     // Battery - every 25th tick (4 Hz at 100 Hz timer)
@@ -226,25 +227,29 @@ static bool mbot_loop(repeating_timer_t *rt) {
             &mbot_state.vy,
             &mbot_state.wz
         );
+        // Integrate over the MEASURED time since the last tick, not the nominal MAIN_LOOP_PERIOD.
+        // Wheel speeds above are ticks / measured dt, so integrating with the nominal 10 ms
+        // dropped ~6% of every distance and turn when the loop ran slow (measured ~10.6 ms).
+        const float odom_dt = (float)mbot_state.encoder_delta_t * 1e-6f;
         mbot_calculate_odometry(
             mbot_state.vx,
             mbot_state.vy,
             mbot_state.wz,
-            MAIN_LOOP_PERIOD,
+            odom_dt,
             &mbot_state.odom_x,
             &mbot_state.odom_y,
             &mbot_state.odom_theta
         );
-        // mbot_calculate_gyrodometry(
-        //     mbot_state.vx,
-        //     mbot_state.vy,
-        //     mbot_state.wz,
-        //     MAIN_LOOP_PERIOD,
-        //     mbot_state.imu_gyro[2],
-        //     &mbot_state.odom_x,
-        //     &mbot_state.odom_y,
-        //     &mbot_state.odom_theta
-        // );
+        mbot_calculate_gyrodometry(
+            mbot_state.vx,
+            mbot_state.vy,
+            mbot_state.wz,
+            odom_dt,
+            mbot_state.imu_gyro[2],
+            &mbot_state.gyrodom_x,
+            &mbot_state.gyrodom_y,
+            &mbot_state.gyrodom_theta
+        );
         /* Populate odometry and TF ROS messages with the exact timestamp of this calculation */
         int64_t stamp_ns = rmw_uros_epoch_nanos();
 
@@ -265,6 +270,24 @@ static bool mbot_loop(repeating_timer_t *rt) {
         odom_msg.twist.twist.linear.x  = mbot_state.vx;
         odom_msg.twist.twist.linear.y  = mbot_state.vy;
         odom_msg.twist.twist.angular.z = mbot_state.wz;
+
+        /* Gyrodometry message */
+        gyrodom_msg.header.stamp.sec     = odom_msg.header.stamp.sec;
+        gyrodom_msg.header.stamp.nanosec = odom_msg.header.stamp.nanosec;
+        gyrodom_msg.pose.pose.position.x = mbot_state.gyrodom_x;
+        gyrodom_msg.pose.pose.position.y = mbot_state.gyrodom_y;
+        gyrodom_msg.pose.pose.position.z = 0.0f;
+
+        float gcy = cosf(mbot_state.gyrodom_theta * 0.5f);
+        float gsy = sinf(mbot_state.gyrodom_theta * 0.5f);
+        gyrodom_msg.pose.pose.orientation.w = gcy;
+        gyrodom_msg.pose.pose.orientation.x = 0.0f;
+        gyrodom_msg.pose.pose.orientation.y = 0.0f;
+        gyrodom_msg.pose.pose.orientation.z = gsy;
+
+        gyrodom_msg.twist.twist.linear.x  = mbot_state.vx;
+        gyrodom_msg.twist.twist.linear.y  = mbot_state.vy;
+        gyrodom_msg.twist.twist.angular.z = mbot_state.wz;
 
         /* TF message (odom -> base_footprint) */
         tf_msg.transforms.data[0].header.stamp.sec     = odom_msg.header.stamp.sec;
@@ -439,7 +462,9 @@ int main() {
 
     printf("\nStarting MBot Loop...\n");
     mbot_state.last_encoder_time = time_us_64(); 
-    if (!add_repeating_timer_ms((int32_t)(MAIN_LOOP_PERIOD * 1000.0f), mbot_loop, NULL, &mbot_loop_timer)){
+    // Negative delay = fixed start-to-start period (Pico SDK). A positive delay waits
+    // MAIN_LOOP_PERIOD *after* each callback ends, so the real period was ~10.6 ms.
+    if (!add_repeating_timer_ms(-(int32_t)(MAIN_LOOP_PERIOD * 1000.0f), mbot_loop, NULL, &mbot_loop_timer)){
         printf("Failed to add control loop timer! Halting.\r\n");
         while(1) {tight_loop_contents();}
     }

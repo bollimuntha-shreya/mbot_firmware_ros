@@ -16,6 +16,10 @@
 #include "config/mbot_classic_config.h"
 #include "config/mbot_classic_default_pid.h"
 
+#define FF_STALL_VEL   0.3f   // rad/s; below this the wheel is treated as stalled
+#define FF_SAT_FRAC    0.98f  // drop points within 2% of the sweep's top speed
+#define FF_SETTLE_MS   300    // wait after each duty change before measuring
+
 mbot_bhy_data_t mbot_imu_data;
 mbot_bhy_config_t mbot_imu_config;
 
@@ -53,20 +57,54 @@ int find_index_of_max_positive(float* arr, int size) {
     return idx;
 }
 
-void least_squares_fit(float* pwms, float* speeds, int n, float* m, float* b) {
-    float sum_x = 0.0, sum_y = 0.0, sum_xy = 0.0, sum_xx = 0.0;
-
+// Accumulate least-squares sums over points with stall_thresh < |speed| < upper.
+static int ls_accumulate(const float* pwms, const float* speeds, int n,
+                         float stall_thresh, float upper,
+                         float* sx, float* sy, float* sxy, float* sxx) {
+    int k = 0;
+    *sx = *sy = *sxy = *sxx = 0.0f;
     for (int i = 0; i < n; ++i) {
-        if (speeds[i] != 0.0) {
-            sum_x += speeds[i];
-            sum_y += pwms[i];
-            sum_xy += speeds[i] * pwms[i];
-            sum_xx += speeds[i] * speeds[i];
+        float a = fabsf(speeds[i]);
+        if (a > stall_thresh && a < upper) {
+            *sx  += speeds[i];
+            *sy  += pwms[i];
+            *sxy += speeds[i] * pwms[i];
+            *sxx += speeds[i] * speeds[i];
+            k++;
         }
     }
+    return k;
+}
 
-    *m = (n * sum_xy - sum_x * sum_y) / (n * sum_xx - sum_x * sum_x);
-    *b = (sum_y - *m * sum_x) / n;
+// Fit pwm = m * speed + b (the form used by calibrated_pwm_from_vel_cmd()).
+// Excludes stalled points (|speed| <= stall_thresh, i.e. deadband) and
+// saturated points (|speed| >= sat_frac * max |speed|). Returns the number of
+// points used, or 0 if the fit failed (m and b are then set to 0).
+int least_squares_fit(const float* pwms, const float* speeds, int n,
+                      float stall_thresh, float sat_frac, float* m, float* b) {
+    float vmax = 0.0f;
+    for (int i = 0; i < n; ++i) {
+        if (fabsf(speeds[i]) > vmax) vmax = fabsf(speeds[i]);
+    }
+
+    float sx, sy, sxy, sxx;
+    int k = ls_accumulate(pwms, speeds, n, stall_thresh, sat_frac * vmax, &sx, &sy, &sxy, &sxx);
+    if (k < 3) {
+        // Too few points in the linear region: fall back to all moving points.
+        k = ls_accumulate(pwms, speeds, n, stall_thresh, INFINITY, &sx, &sy, &sxy, &sxx);
+    }
+
+    float denom = k * sxx - sx * sx;
+    if (k < 2 || fabsf(denom) < 1e-9f) {
+        printf("[WARN] least_squares_fit: not enough moving points (k=%d), fit failed\n", k);
+        *m = 0.0f;
+        *b = 0.0f;
+        return 0;
+    }
+
+    *m = (k * sxy - sx * sy) / denom;
+    *b = (sy - *m * sx) / k;
+    return k;
 }
 
 void print_mbot_params_dd(const mbot_params_t* params) {
@@ -268,6 +306,9 @@ int main() {
         float d = i * 1.0/(float)num_points;
         mbot_motor_set_duty(MOT_R, params.motor_polarity[MOT_R] * -d);
         mbot_motor_set_duty(MOT_L, params.motor_polarity[MOT_L] * -d);
+        sleep_ms(FF_SETTLE_MS);           // let the wheel reach steady state
+        mbot_encoder_read_delta(MOT_R);   // discard ticks from the transient
+        mbot_encoder_read_delta(MOT_L);
         sleep_ms(dt * 1000);
         duty_right[i] = -d;
         duty_left[i] = -d;
@@ -278,8 +319,8 @@ int main() {
     
     int n = sizeof(duty_right) / sizeof(duty_right[0]);
     float m_rn, b_rn, m_ln, b_ln;
-    least_squares_fit(duty_right, wheel_speed_right, n, &m_rn, &b_rn);
-    least_squares_fit(duty_left, wheel_speed_left, n, &m_ln, &b_ln);
+    int k_rn = least_squares_fit(duty_right, wheel_speed_right, n, FF_STALL_VEL, FF_SAT_FRAC, &m_rn, &b_rn);
+    int k_ln = least_squares_fit(duty_left, wheel_speed_left, n, FF_STALL_VEL, FF_SAT_FRAC, &m_ln, &b_ln);
     
     //slow down
 
@@ -303,6 +344,9 @@ int main() {
         float d = i * 1.0/(float)num_points;
         mbot_motor_set_duty(MOT_R, params.motor_polarity[MOT_R] * d);
         mbot_motor_set_duty(MOT_L, params.motor_polarity[MOT_L] * d);
+        sleep_ms(FF_SETTLE_MS);           // let the wheel reach steady state
+        mbot_encoder_read_delta(MOT_R);   // discard ticks from the transient
+        mbot_encoder_read_delta(MOT_L);
         sleep_ms(dt * 1000);
         duty_right[i] = d;
         duty_left[i] = d;
@@ -322,8 +366,8 @@ int main() {
     mbot_motor_set_duty(MOT_L, 0.0);
 
     float m_rp, b_rp, m_lp, b_lp;
-    least_squares_fit(duty_right, wheel_speed_right, n, &m_rp, &b_rp);
-    least_squares_fit(duty_left, wheel_speed_left, n, &m_lp, &b_lp);
+    int k_rp = least_squares_fit(duty_right, wheel_speed_right, n, FF_STALL_VEL, FF_SAT_FRAC, &m_rp, &b_rp);
+    int k_lp = least_squares_fit(duty_left, wheel_speed_left, n, FF_STALL_VEL, FF_SAT_FRAC, &m_lp, &b_lp);
     
     params.slope_pos[MOT_R] = m_rp;
     params.slope_pos[MOT_L] = m_lp;
@@ -335,14 +379,14 @@ int main() {
     params.itrcpt_neg[MOT_L] = b_ln;
 
     printf("Right Motor Calibration: \n");
-    printf("m_rp: %f\n", m_rp);
+    printf("m_rp: %f (n=%d of %d)\n", m_rp, k_rp, n);
     printf("b_rp: %f\n", b_rp);
-    printf("m_rn: %f\n", m_rn);
+    printf("m_rn: %f (n=%d of %d)\n", m_rn, k_rn, n);
     printf("b_rn: %f\n", b_rn);
     printf("Left Motor Calibration: \n");
-    printf("m_lp: %f\n", m_lp);
+    printf("m_lp: %f (n=%d of %d)\n", m_lp, k_lp, n);
     printf("b_lp: %f\n", b_lp);
-    printf("m_ln: %f\n", m_ln);
+    printf("m_ln: %f (n=%d of %d)\n", m_ln, k_ln, n);
     printf("b_ln: %f\n", b_ln);
 
     // Store default PID gains into params struct
